@@ -18,6 +18,7 @@ from telegram.ext import (  # noqa: E402
 from src.bot.handlers import (  # noqa: E402
     add_game,
     add_guest,
+    ballot_button_callback,
     cancel_night,
     cancel_night_callback,
     create_poll,
@@ -89,7 +90,9 @@ def main():
     app.add_handler(CallbackQueryHandler(cancel_night_callback, pattern="^cancel_night$"))
     app.add_handler(CallbackQueryHandler(toggle_weights_callback, pattern="^toggle_weights$"))
     app.add_handler(CallbackQueryHandler(poll_settings_callback, pattern="^poll_settings$"))
-    # Votes arrive as widget queries from each player's ballot, not as callbacks.
+    # Votes come from each player's ballot: button taps, or widget queries if
+    # ballots are widgets.
+    app.add_handler(CallbackQueryHandler(ballot_button_callback, pattern=r"^ballot_"))
     app.add_handler(WidgetQueryHandler(widget_query_callback))
     app.add_handler(CallbackQueryHandler(custom_poll_action_callback, pattern=r"^poll_guest:"))
     app.add_handler(CallbackQueryHandler(custom_poll_action_callback, pattern=r"^poll_mygame:"))

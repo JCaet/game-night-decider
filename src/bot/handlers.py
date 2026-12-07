@@ -1,14 +1,18 @@
+import asyncio
 import contextlib
 import functools
 import html
 import logging
 import math
+import os
 import random
 import textwrap
 import time
 from collections import namedtuple
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import cast
+from weakref import WeakValueDictionary
 
 import telegram
 from sqlalchemy import delete, exists, func, or_, select
@@ -20,11 +24,19 @@ from telegram import (
     ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LinkPreviewOptions,
     Update,
 )
-from telegram.constants import ChatAction, ChatType
+from telegram.constants import ChatAction, ChatType, ParseMode
 from telegram.ext import ContextTypes
 
+from src.bot.button_ballot import (
+    BUTTON_BALLOT,
+    BallotCatalog,
+    BallotVotes,
+    build_catalog,
+    render_ballot,
+)
 from src.bot.widgets import (
     Ballot,
     WidgetTooLarge,
@@ -191,6 +203,12 @@ _MESSAGE_TEXT_LIMIT = 4096
 # Start parameter of the deep link behind a poll's Vote button: /start b_<poll_id>
 _BALLOT_START_PREFIX = "b_"
 
+# Whether ballots are HTML widgets or messages with buttons. Telegram stopped
+# letting ordinary bots send widgets on 2026-11-13, so buttons are the default;
+# set this once they are allowed again (#131).
+# Ballots of the other kind in a running poll are replaced as they are met.
+WIDGET_BALLOTS = os.getenv("WIDGET_BALLOTS", "").strip().lower() in ("1", "true", "yes")
+
 # (name length, with BGG ids) tried in turn when a ballot's HTML is over
 # Telegram's size limit. Ids go first: without them a game's link falls back to
 # a BGG search for its name, which costs the voter less than a cut-off name.
@@ -306,7 +324,7 @@ def _refreshes_polls(handler):
     """Re-render running polls after a handler that can change a collection.
 
     A poll's game list is derived from its players' collections, and each
-    ballot has that list baked into its HTML. Without this a change would sit
+    ballot shows that list. Without this a change would sit
     unseen until the next vote or manual refresh.
     """
 
@@ -364,8 +382,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # Try to send photo if it exists, otherwise fall back to text
-    import os
-
     banner_path = "assets/welcome_banner.png"
 
     caption = (
@@ -2818,28 +2834,35 @@ async def create_custom_poll(
 # Ballots
 # ---------------------------------------------------------------------------- #
 #
-# Voting happens on a ballot: a Bot API 10.4 HTML widget in each player's
-# private chat with the bot, opened from the poll's Vote button. The poll
-# message in the group only shows the tally.
+# Voting happens on a ballot in each player's private chat with the bot, opened
+# from the poll's Vote button. The poll message in the group only shows the tally.
 #
 # This replaced a vote keyboard on the poll message itself. That message is
 # shared, so it could hold no per-user state (paging it moved everyone's page,
 # #90 / #92), and Telegram caps an edited keyboard at 100 buttons, which a
-# large combined collection overflows. A ballot is per user and pages locally.
-# Private chats are the only place production allows widgets today.
+# large combined collection overflows. A ballot is per user and pages on its own.
 #
-# A ballot's HTML — and so its game list — is fixed once sent, and it names
+# There are two kinds, chosen by WIDGET_BALLOTS. A button ballot is an ordinary
+# message, redrawn in place (button_ballot.py). A widget ballot is a Bot API 10.4
+# HTML widget (widgets.py), which Telegram currently refuses to deliver.
+#
+# A widget's HTML — and so its game list — is fixed once sent, and it names
 # games by position. Two things keep that honest when the list changes: every
 # render replaces ballots whose list is stale (_sync_ballots), and every vote
 # checks the ballot's catalog_hash before trusting a position.
 
 
-def _build_poll_ballot(game_poll, games, priority_ids, session_obj) -> Ballot | None:
-    """Render a poll's ballot, trimming it step by step if that is what it takes to fit."""
+def _ballot_title_and_seed(game_poll, session_obj) -> tuple[str, int | None]:
+    """A ballot's heading, and the seed its games are shuffled by, if they are."""
     seed = None
     if session_obj and session_obj.shuffle_options:
         seed = game_poll.shuffle_seed or 0
-    title = game_poll.chat_title or "Game Night"
+    return game_poll.chat_title or "Game Night", seed
+
+
+def _build_poll_ballot(game_poll, games, priority_ids, session_obj) -> Ballot | None:
+    """Render a poll's widget, trimming it step by step if that is what it takes to fit."""
+    title, seed = _ballot_title_and_seed(game_poll, session_obj)
     for name_limit, with_ids in _BALLOT_FITS:
         try:
             return build_ballot(title, games, priority_ids, name_limit, seed, with_ids)
@@ -2849,26 +2872,35 @@ def _build_poll_ballot(game_poll, games, priority_ids, session_obj) -> Ballot | 
     return None
 
 
+def _ballot_tallies(
+    votes, member_ids, hide_results: bool
+) -> tuple[dict[int, int] | None, dict[int, int] | None]:
+    """Votes per game and per complexity level, or (None, None) if results are hidden."""
+    if hide_results:
+        return None, None
+    vote_counts: dict[int, int] = {}
+    category_counts: dict[int, int] = {}
+    for v in votes:
+        if v.user_id not in member_ids:
+            continue
+        if v.vote_type == VoteType.CATEGORY:
+            category_counts[v.category_level] = category_counts.get(v.category_level, 0) + 1
+        elif v.game_id is not None:
+            vote_counts[v.game_id] = vote_counts.get(v.game_id, 0) + 1
+    return vote_counts, category_counts
+
+
 def _ballot_state(
     ballot: Ballot, votes, user_id: int, member_ids, session_obj, error: str | None = None
 ) -> str:
-    """One user's ballot state from all of a poll's votes.
+    """One user's widget state from all of a poll's votes.
 
     `votes` includes those of players who have left: they are kept for a
     rejoin, shown to their owner, and left out of the tallies.
     """
-    vote_counts: dict[int, int] | None = None
-    category_counts: dict[int, int] | None = None
-    if not (session_obj and session_obj.hide_results):
-        vote_counts, category_counts = {}, {}
-        for v in votes:
-            if v.user_id not in member_ids:
-                continue
-            if v.vote_type == VoteType.CATEGORY:
-                category_counts[v.category_level] = category_counts.get(v.category_level, 0) + 1
-            elif v.game_id is not None:
-                vote_counts[v.game_id] = vote_counts.get(v.game_id, 0) + 1
-
+    vote_counts, category_counts = _ballot_tallies(
+        votes, member_ids, bool(session_obj and session_obj.hide_results)
+    )
     mine = [v for v in votes if v.user_id == user_id]
     vote_limit = session_obj.vote_limit if session_obj else VoteLimit.UNLIMITED
     return build_ballot_state(
@@ -2883,8 +2915,134 @@ def _ballot_state(
     )
 
 
+# Two edits of one ballot can reach Telegram in either order, and whichever is
+# last is what stays on screen. A ballot is drawn only while holding its voter's
+# lock, where it is at re-read, so a tally update cannot undo a change of page.
+_ballot_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+
+
+def _ballot_lock(user_id: int) -> asyncio.Lock:
+    lock = _ballot_locks.get(user_id)
+    if lock is None:
+        lock = _ballot_locks[user_id] = asyncio.Lock()
+    return lock
+
+
+@dataclass(frozen=True)
+class _ButtonBallotPoll:
+    """What every button ballot of a poll is drawn from, bar the votes.
+
+    Plain values rather than ORM objects: cast_vote can roll back, which
+    expires those, and the ballot still has to be redrawn afterwards.
+    """
+
+    catalog: BallotCatalog
+    limit: int | None
+    hide_results: bool
+
+    @classmethod
+    def of(cls, game_poll, games, priority_ids, session_obj) -> "_ButtonBallotPoll":
+        title, seed = _ballot_title_and_seed(game_poll, session_obj)
+        vote_limit = session_obj.vote_limit if session_obj else VoteLimit.UNLIMITED
+        return cls(
+            catalog=build_catalog(title, games, priority_ids, seed),
+            limit=PollService.calculate_effective_limit(vote_limit, len(games)),
+            hide_results=bool(session_obj and session_obj.hide_results),
+        )
+
+    def message(self, votes, user_id: int, member_ids, tab: int | None, page: int) -> dict:
+        """One voter's ballot, as arguments for sending or editing a message."""
+        mine = [v for v in votes if v.user_id == user_id]
+        game_counts, level_counts = _ballot_tallies(votes, member_ids, self.hide_results)
+        text, keyboard = render_ballot(
+            self.catalog,
+            BallotVotes(
+                my_games={v.game_id for v in mine if v.vote_type == VoteType.GAME},
+                my_levels={v.category_level for v in mine if v.vote_type == VoteType.CATEGORY},
+                limit=self.limit,
+                game_counts=game_counts,
+                level_counts=level_counts,
+                paused=user_id not in member_ids,
+            ),
+            tab,
+            page,
+        )
+        return {
+            "text": text,
+            "reply_markup": keyboard,
+            "parse_mode": ParseMode.HTML,
+            "link_preview_options": LinkPreviewOptions(is_disabled=True),
+        }
+
+
+async def _edit_ballot_text(bot, user_id: int, message_id: int, **message) -> None:
+    """Edit a button ballot. Finding it already up to date is not an error."""
+    try:
+        await bot.edit_message_text(chat_id=user_id, message_id=message_id, **message)
+    except telegram.error.BadRequest as e:
+        if "not modified" not in str(e).lower():
+            raise
+
+
+async def _redraw_button_ballot(
+    bot, session, poll: _ButtonBallotPoll, ballot_id: int, user_id: int, votes, member_ids
+) -> None:
+    """Redraw a ballot where its voter left it. Call while holding their lock."""
+    # Selects columns, not the row: the session may hold an older copy of it.
+    current = (
+        await session.execute(
+            select(PollBallot.message_id, PollBallot.tab, PollBallot.page).where(
+                PollBallot.id == ballot_id
+            )
+        )
+    ).one_or_none()
+    if current is None:
+        return  # The poll closed in the meantime.
+    await _edit_ballot_text(
+        bot,
+        user_id,
+        current.message_id,
+        **poll.message(votes, user_id, member_ids, current.tab, current.page),
+    )
+
+
+async def _send_button_ballot(
+    bot, poll: _ButtonBallotPoll, user_id: int, votes, member_ids, *, silent: bool = False
+) -> int:
+    """Send a fresh button ballot and return its message id."""
+    sent = await bot.send_message(
+        chat_id=user_id,
+        disable_notification=silent,
+        **poll.message(votes, user_id, member_ids, None, 0),
+    )
+    return int(sent.message_id)
+
+
+async def _replace_with_button_ballot(
+    bot, row: PollBallot, poll: _ButtonBallotPoll, votes, member_ids, *, silent: bool = False
+) -> None:
+    """Send a fresh button ballot and remove the message it supersedes."""
+    old_message_id = row.message_id
+    row.message_id = await _send_button_ballot(
+        bot, poll, row.user_id, votes, member_ids, silent=silent
+    )
+    row.catalog_hash = BUTTON_BALLOT
+    row.tab, row.page = None, 0
+    with contextlib.suppress(Exception):
+        await bot.delete_message(chat_id=row.user_id, message_id=old_message_id)
+
+
+async def _close_ballot_message(bot, row: PollBallot, text: str) -> None:
+    """Make a ballot, of either kind, say that its poll is over."""
+    if row.catalog_hash == BUTTON_BALLOT:
+        async with _ballot_lock(row.user_id):
+            await _edit_ballot_text(bot, row.user_id, row.message_id, text=f"🛑 {text}")
+    else:
+        await edit_widget_data(bot, row.user_id, row.message_id, closed_ballot_state(text))
+
+
 async def _replace_ballot(bot, row: PollBallot, ballot: Ballot, state: str) -> None:
-    """Send a fresh ballot and remove the message it supersedes."""
+    """Send a fresh widget and remove the message it supersedes."""
     old_message_id = row.message_id
     row.message_id = await send_ballot(bot, row.user_id, ballot, state, disable_notification=True)
     row.catalog_hash = ballot.catalog_hash
@@ -2897,8 +3055,9 @@ async def _sync_ballots(
 ) -> None:
     """Bring every open ballot of a poll up to date.
 
-    A ballot built from the current game list gets the new tallies pushed to
-    it; one built from an older list is replaced.
+    A button ballot is redrawn. A widget built from the current game list gets
+    the new tallies pushed to it; one built from an older list is replaced, and
+    so is a ballot of whichever kind is not in use.
     """
     rows = (
         (await session.execute(select(PollBallot).where(PollBallot.poll_id == game_poll.poll_id)))
@@ -2907,6 +3066,10 @@ async def _sync_ballots(
     )
     # No games means the lobby is mid-teardown; leave the ballots as they are.
     if not rows or not games:
+        return
+    if not WIDGET_BALLOTS:
+        poll = _ButtonBallotPoll.of(game_poll, games, priority_ids, session_obj)
+        await _sync_button_ballots(bot, session, rows, poll, votes, member_ids)
         return
     ballot = _build_poll_ballot(game_poll, games, priority_ids, session_obj)
     if ballot is None:
@@ -2934,6 +3097,29 @@ async def _sync_ballots(
         await session.commit()
 
 
+async def _sync_button_ballots(
+    bot, session, rows, poll: _ButtonBallotPoll, votes, member_ids
+) -> None:
+    """Redraw every ballot of a poll, replacing any that are still widgets."""
+    replaced = False
+    for row in rows:
+        try:
+            if row.catalog_hash != BUTTON_BALLOT:
+                await _replace_with_button_ballot(bot, row, poll, votes, member_ids, silent=True)
+                replaced = True
+                continue
+            async with _ballot_lock(row.user_id):
+                await _redraw_button_ballot(
+                    bot, session, poll, row.id, row.user_id, votes, member_ids
+                )
+        except Exception as e:
+            # One unreachable voter (bot blocked, ballot deleted) must not
+            # stop the others from being updated.
+            logger.info("Could not update the ballot of user %s: %s", row.user_id, e)
+    if replaced:
+        await session.commit()
+
+
 async def _retire_ballots(bot, session, poll_id: str, text: str) -> None:
     """Mark every ballot of a poll as closed. Call before the poll row is deleted."""
     rows = (
@@ -2941,10 +3127,57 @@ async def _retire_ballots(bot, session, poll_id: str, text: str) -> None:
         .scalars()
         .all()
     )
-    state = closed_ballot_state(text)
     for row in rows:
         with contextlib.suppress(Exception):
-            await edit_widget_data(bot, row.user_id, row.message_id, state)
+            await _close_ballot_message(bot, row, text)
+
+
+async def _open_widget_ballot(
+    bot, row: PollBallot | None, poll_id: str, user_id: int, ballot: Ballot, state: str
+) -> PollBallot | None:
+    """Refresh, replace or send a voter's widget. Returns the row to add if it is their first."""
+    if row is None:
+        return PollBallot(
+            poll_id=poll_id,
+            user_id=user_id,
+            message_id=await send_ballot(bot, user_id, ballot, state),
+            catalog_hash=ballot.catalog_hash,
+        )
+    if row.catalog_hash == ballot.catalog_hash:
+        # Fails only if the voter deleted the message; then send anew.
+        with contextlib.suppress(telegram.error.TelegramError):
+            await edit_widget_data(bot, user_id, row.message_id, state)
+            return None
+    await _replace_ballot(bot, row, ballot, state)
+    return None
+
+
+async def _open_button_ballot(
+    bot,
+    session,
+    row: PollBallot | None,
+    poll_id: str,
+    user_id: int,
+    poll: _ButtonBallotPoll,
+    votes,
+    member_ids,
+) -> PollBallot | None:
+    """Redraw, replace or send a voter's button ballot, like _open_widget_ballot."""
+    if row is None:
+        return PollBallot(
+            poll_id=poll_id,
+            user_id=user_id,
+            message_id=await _send_button_ballot(bot, poll, user_id, votes, member_ids),
+            catalog_hash=BUTTON_BALLOT,
+        )
+    if row.catalog_hash == BUTTON_BALLOT:
+        # Fails only if the voter deleted the message; then send anew.
+        with contextlib.suppress(telegram.error.TelegramError):
+            async with _ballot_lock(user_id):
+                await _redraw_button_ballot(bot, session, poll, row.id, user_id, votes, member_ids)
+            return None
+    await _replace_with_button_ballot(bot, row, poll, votes, member_ids)
+    return None
 
 
 async def _open_ballot(update: Update, context: ContextTypes.DEFAULT_TYPE, poll_id: str) -> None:
@@ -2978,52 +3211,164 @@ async def _open_ballot(update: Update, context: ContextTypes.DEFAULT_TYPE, poll_
         valid_games, priority_ids = await get_session_valid_games(session, chat_id)
         games = await _merge_added_games(session, poll_id, valid_games)
         session_obj = await session.get(Session, chat_id)
-        ballot = _build_poll_ballot(game_poll, games, priority_ids, session_obj) if games else None
-        if ballot is None:
-            await message.reply_text("I couldn't build a ballot for this poll's games.")
+        if not games:
+            await message.reply_text("There are no games to vote on right now.")
             return
 
         votes = await PollService.get_votes_for_poll(session, poll_id)
-        state = _ballot_state(ballot, votes, user.id, member_ids, session_obj)
         row = await session.scalar(
             select(PollBallot).where(PollBallot.poll_id == poll_id, PollBallot.user_id == user.id)
         )
+        new_row = None
         try:
-            kept = False
-            if row is not None and row.catalog_hash == ballot.catalog_hash:
-                # Fails only if the voter deleted the message; then send anew.
-                with contextlib.suppress(telegram.error.TelegramError):
-                    await edit_widget_data(context.bot, user.id, row.message_id, state)
-                    kept = True
-            if kept:
-                pass
-            elif row is None:
-                message_id = await send_ballot(context.bot, user.id, ballot, state)
-                session.add(
-                    PollBallot(
-                        poll_id=poll_id,
-                        user_id=user.id,
-                        message_id=message_id,
-                        catalog_hash=ballot.catalog_hash,
-                    )
+            if WIDGET_BALLOTS:
+                ballot = _build_poll_ballot(game_poll, games, priority_ids, session_obj)
+                if ballot is None:
+                    await message.reply_text("I couldn't build a ballot for this poll's games.")
+                    return
+                state = _ballot_state(ballot, votes, user.id, member_ids, session_obj)
+                new_row = await _open_widget_ballot(
+                    context.bot, row, poll_id, user.id, ballot, state
                 )
             else:
-                await _replace_ballot(context.bot, row, ballot, state)
+                poll = _ButtonBallotPoll.of(game_poll, games, priority_ids, session_obj)
+                new_row = await _open_button_ballot(
+                    context.bot, session, row, poll_id, user.id, poll, votes, member_ids
+                )
+            if new_row is not None:
+                session.add(new_row)
             await session.commit()
         except telegram.error.TelegramError as e:
             logger.warning(
                 "Could not send a ballot for poll %s to user %s: %s", poll_id, user.id, e
             )
-            await message.reply_text("I couldn't open your ballot. Update Telegram and try again.")
+            await message.reply_text(
+                "I couldn't open your ballot. Tap 🗳 Vote in the group to try again."
+            )
             return
         except IntegrityError:
             # Two taps raced; the other one's ballot is the one on record.
+            extra_message_id = new_row.message_id if new_row is not None else None
             await session.rollback()
+            if extra_message_id is not None:
+                with contextlib.suppress(Exception):
+                    await context.bot.delete_message(chat_id=user.id, message_id=extra_message_id)
 
     # The deep link arrives as a "/start b_..." message from the voter. Removing
     # it leaves the ballot as the last thing in the chat.
     with contextlib.suppress(Exception):
         await message.delete()
+
+
+def _parse_ballot_button(data: str | None) -> tuple[str, list[int]] | None:
+    """Decode a ballot button: ballot_game:<id>, ballot_level:<n> or ballot_view:<tab>:<page>."""
+    action, *args = (data or "").split(":")
+    try:
+        numbers = [int(arg) for arg in args]
+    except ValueError:
+        return None
+    expected = {"ballot_game": 1, "ballot_level": 1, "ballot_view": 2}
+    return (action, numbers) if len(numbers) == expected.get(action) else None
+
+
+async def ballot_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle a tap on a button ballot: toggle a vote, or show another tab or page."""
+    query = update.callback_query
+    bot = context.bot
+    user = query.from_user
+
+    async def answer(text: str | None = None) -> None:
+        # Text goes in a popup: it is always the reason a tap did nothing.
+        with contextlib.suppress(telegram.error.TelegramError):
+            await query.answer(text, show_alert=text is not None)
+
+    request = _parse_ballot_button(query.data)
+    if request is None or query.message is None:
+        await answer("That button no longer works. Tap 🗳 Vote in the group again.")
+        return
+    action, args = request
+    message_id = query.message.message_id
+
+    async with db.AsyncSessionLocal() as session:
+        row = await session.scalar(
+            select(PollBallot).where(
+                PollBallot.user_id == user.id, PollBallot.message_id == message_id
+            )
+        )
+        game_poll = await session.get(GameNightPoll, row.poll_id) if row else None
+        if row is None or game_poll is None:
+            # The poll is over and took its ballot rows with it.
+            await answer("This poll is closed.")
+            with contextlib.suppress(telegram.error.TelegramError):
+                await _edit_ballot_text(bot, user.id, message_id, text="🛑 This poll is closed.")
+            return
+
+        chat_id = game_poll.chat_id
+        poll_id = game_poll.poll_id
+        poll_message_id = game_poll.message_id
+        ballot_id = row.id
+        valid_games, priority_ids = await get_session_valid_games(session, chat_id)
+        games = await _merge_added_games(session, poll_id, valid_games)
+        session_obj = await session.get(Session, chat_id)
+        member_ids = await get_active_member_ids(session, chat_id)
+        if not games:
+            await answer("There are no games to vote on right now.")
+            return
+        poll = _ButtonBallotPoll.of(game_poll, games, priority_ids, session_obj)
+
+        voted = False
+        if action == "ballot_view":
+            await answer()
+        else:
+            (target,) = args
+            is_game = action == "ballot_game"
+            if user.id not in member_ids:
+                await answer("You're not in this game night. Join in the group to vote.")
+            elif target not in (poll.catalog.game_ids if is_game else poll.catalog.levels):
+                await answer("That's no longer on this poll.")
+            else:
+                result = await PollService.cast_vote(
+                    session=session,
+                    poll_id=poll_id,
+                    user_id=user.id,
+                    target_id=target,
+                    vote_type=VoteType.GAME if is_game else VoteType.CATEGORY,
+                    user_name=user.first_name,
+                    vote_limit=session_obj.vote_limit if session_obj else VoteLimit.UNLIMITED,
+                    game_count=len(games),
+                    user_last_name=user.last_name,
+                    user_tg_username=user.username,
+                    valid_game_ids=poll.catalog.game_ids,
+                    valid_category_levels=poll.catalog.levels,
+                )
+                voted = result.success
+                await answer(None if result.success else result.message)
+
+        try:
+            async with _ballot_lock(user.id):
+                if action == "ballot_view":
+                    tab, page = args
+                    await session.execute(
+                        sa_update(PollBallot)
+                        .where(PollBallot.id == ballot_id)
+                        .values(tab=tab, page=page)
+                    )
+                    await session.commit()
+                votes = await PollService.get_votes_for_poll(session, poll_id)
+                await _redraw_button_ballot(
+                    bot, session, poll, ballot_id, user.id, votes, member_ids
+                )
+        except telegram.error.TelegramError as e:
+            # The vote is recorded; the render below tries the ballot again.
+            logger.warning("Could not redraw the ballot of user %s: %s", user.id, e)
+
+        # Updates the group tally and every other ballot. Debounced, so a burst
+        # of votes collapses into one round of edits.
+        if voted and not _schedule_poll_render(context, chat_id, poll_message_id, poll_id):
+            valid_games, priority_ids = await get_session_valid_games(session, chat_id)
+            await render_poll_message(
+                bot, chat_id, poll_message_id, session, poll_id, valid_games, priority_ids
+            )
 
 
 def _parse_ballot_request(data: object, ballot: Ballot) -> tuple[VoteType, int] | None:
@@ -3041,7 +3386,7 @@ def _parse_ballot_request(data: object, ballot: Ballot) -> tuple[VoteType, int] 
 
 
 async def widget_query_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle a tap on a ballot: toggle the vote and answer with the fresh state."""
+    """Handle a tap on a widget ballot: toggle the vote and answer with the fresh state."""
     query = widget_query_of(update)
     if query is None:
         return
