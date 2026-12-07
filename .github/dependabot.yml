@@ -8,6 +8,11 @@ updates:
       prefix: "chore(deps)"
       prefix-development: "chore(deps-dev)"
       include: "scope"
+    ignore:
+      # python-telegram-bot 22.8 requires httpx <0.29, so this can't resolve and
+      # fails the whole run. Remove once it allows 0.29.
+      - dependency-name: "httpx"
+        versions: [">=0.29"]
     groups:
       python-minor-patch:
         applies-to: version-updates
