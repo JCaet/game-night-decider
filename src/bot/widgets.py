@@ -5,6 +5,11 @@ this bot already reaches other newer features: raw requests out, and
 ``Update.api_kwargs`` in. Everything that knows the wire format lives here, so
 it is one module to delete once PTB ships Bot API 10.4.
 
+Unused unless WIDGET_BALLOTS is set: on 2026-11-13 Telegram stopped letting
+ordinary bots send widgets (INPUT_MEDIA_WIDGET_NOT_ALLOWED), see
+https://github.com/tdlib/telegram-bot-api/issues/947. Until that is lifted,
+ballots are made of buttons instead (src/bot/button_ballot.py).
+
 Limits are from https://core.telegram.org/bots/widgets. A widget's HTML cannot
 be edited after sending -- only its data -- so the game list is baked into the
 HTML and everything that changes (votes, tallies, closing) travels as state.
@@ -12,7 +17,6 @@ HTML and everything that changes (votes, tallies, closing) travels as state.
 
 import hashlib
 import json
-import random
 import re
 import time
 import zlib
@@ -25,7 +29,7 @@ from typing import Any
 from telegram import Bot, Update
 from telegram.ext import BaseHandler
 
-from src.core.logic import group_games_by_complexity
+from src.core.logic import ballot_order
 from src.core.models import Game
 
 WIDGET_HTML_MAX_BYTES = 32768
@@ -173,10 +177,7 @@ def build_ballot(
 ) -> Ballot:
     """Render the ballot widget for a poll's games.
 
-    Games are grouped by complexity, heaviest first, matching the order the
-    poll has always listed them in; within a level the starred games lead, then
-    the rest by name. With a shuffle_seed each level is shuffled instead, the
-    same way for every ballot of the poll.
+    Games are listed in ballot_order.
 
     Two things buy room on a ballot that is too big: with_ids=False leaves out
     the BGG ids (each game then links to a BGG search for its name), and
@@ -185,17 +186,8 @@ def build_ballot(
     Raises:
         WidgetTooLarge: the HTML is over the raw or the compressed limit.
     """
-    groups = group_games_by_complexity(list(games))
-    levels = tuple(sorted(groups, reverse=True))
-    for level, group in groups.items():
-        if shuffle_seed is None:
-            # The id settles ties between same-named games: positions must not
-            # depend on the order the database happened to return them in.
-            group.sort(key=lambda g: (g.id not in priority_ids, g.name, g.id))
-        else:
-            # Seeded per level, so one level changing leaves the others alone.
-            group.sort(key=lambda g: g.id)
-            random.Random(shuffle_seed ^ level).shuffle(group)
+    groups = ballot_order(games, priority_ids, shuffle_seed)
+    levels = tuple(groups)
 
     def short(name: str) -> str:
         if name_limit is None or len(name) <= name_limit:

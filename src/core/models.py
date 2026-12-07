@@ -183,11 +183,12 @@ class GameNightPoll(Base):
 
 
 class PollBallot(Base):
-    """A voter's ballot widget for a poll, living in their private chat with the bot.
+    """A voter's ballot for a poll, living in their private chat with the bot.
 
-    A widget's HTML cannot be edited once sent, so catalog_hash records which
-    game list this message was built from; when the poll's list moves on, the
-    ballot is replaced rather than updated.
+    A ballot is an HTML widget or a message with buttons. A widget's HTML cannot
+    be edited once sent, so catalog_hash records which game list it was built
+    from; when the poll's list moves on, it is replaced rather than updated. A
+    button ballot is simply redrawn, and holds a fixed marker there instead.
     """
 
     __tablename__ = "poll_ballots"
@@ -198,6 +199,12 @@ class PollBallot(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, index=True)
     message_id: Mapped[int] = mapped_column(Integer)
     catalog_hash: Mapped[str] = mapped_column(String)
+
+    # What a button ballot is showing, so that redrawing it for someone else's
+    # vote leaves its owner where they were. tab is a complexity level or -1 for
+    # the voter's own picks; NULL until they choose one. Widgets page locally.
+    tab: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    page: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     # Relationships
     poll: Mapped["GameNightPoll"] = relationship(back_populates="ballots")
