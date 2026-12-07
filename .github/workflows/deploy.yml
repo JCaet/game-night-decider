@@ -38,6 +38,11 @@ jobs:
   deploy:
     name: Deploy
     runs-on: ubuntu-latest
+    # One at a time: each deploy deletes every image but its own, which would
+    # include one that another deploy had just pushed.
+    concurrency:
+      group: deploy-cloud-run
+      cancel-in-progress: false
     permissions:
       contents: 'read'
       id-token: 'write'
@@ -138,17 +143,14 @@ jobs:
             exit 1
           fi
 
+      # The new version is already live by now, so a failure here is only untidy.
       - name: Clean up old container images
+        continue-on-error: true
+        env:
+          IMAGE_TAG: ${{ inputs.ref || github.sha }}
         run: |
-          gcloud artifacts docker images list \
-            us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/$SERVICE_NAME \
-            --sort-by="~UPDATE_TIME" \
-            --format="get(DIGEST)" \
-            --limit=999 | tail -n +2 | while read -r digest; do
-              gcloud artifacts docker images delete \
-                us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/$SERVICE_NAME@$digest \
-                --quiet --delete-tags
-          done
+          python3 scripts/cleanup_images.py \
+            "us-central1-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/$SERVICE_NAME" "$IMAGE_TAG"
 
       - name: Sync Bot Configuration
         if: ${{ inputs.sync_bot_config }}
