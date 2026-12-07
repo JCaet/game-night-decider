@@ -217,6 +217,7 @@ def refresh_poll(mock_context):
 
 
 @pytest.fixture
-def ballot(mock_context):
-    """Vote the way players do now: through their ballot widget."""
+def ballot(mock_context, monkeypatch):
+    """Vote through a ballot widget, with widgets switched on."""
+    monkeypatch.setattr(handlers, "WIDGET_BALLOTS", True)
     return BallotDriver(mock_context)

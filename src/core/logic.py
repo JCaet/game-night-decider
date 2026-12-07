@@ -1,3 +1,5 @@
+import random
+from collections.abc import Collection, Sequence
 from typing import Any
 
 from sqlalchemy import func
@@ -56,6 +58,28 @@ def group_games_by_complexity(games: list[Game]) -> dict[int, list[Game]]:
 
     # Remove empty groups
     return {k: v for k, v in groups.items() if v}
+
+
+def ballot_order(
+    games: Sequence[Game], priority_ids: Collection[int], shuffle_seed: int | None = None
+) -> dict[int, list[Game]]:
+    """A poll's games by complexity level, in the order ballots list them.
+
+    Heaviest level first. Within a level the starred games lead, then the rest
+    by name. With a shuffle_seed each level is shuffled instead, the same way
+    for every ballot of the poll.
+    """
+    groups = group_games_by_complexity(list(games))
+    for level, group in groups.items():
+        if shuffle_seed is None:
+            # The id settles ties between same-named games: positions must not
+            # depend on the order the database happened to return them in.
+            group.sort(key=lambda g: (g.id not in priority_ids, g.name, g.id))
+        else:
+            # Seeded per level, so one level changing leaves the others alone.
+            group.sort(key=lambda g: g.id)
+            random.Random(shuffle_seed ^ level).shuffle(group)
+    return {level: groups[level] for level in sorted(groups, reverse=True)}
 
 
 # ---------------------------------------------------------------------------- #
